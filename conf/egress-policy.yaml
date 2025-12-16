@@ -1,0 +1,40 @@
+# Egress Policy Configuration
+# Maps workload SPIFFE IDs to allowed destination URL patterns
+
+# Policy format:
+# policies:
+#   - workload_spiffe_id: "spiffe://example.org/workload-id"
+#     allowed_destinations:
+#       - "https://api.example.com/*"
+#       - "https://db.internal.com:5432/*"
+#     description: "Optional description of this policy"
+
+policies:
+  # Example: Frontend service allowed to connect to backend APIs
+  - workload_spiffe_id: "spiffe://example.org/frontend"
+    allowed_destinations:
+      - "https://api.example.org/*"
+      - "https://auth.example.org/*"
+    description: "Frontend service egress policy"
+
+  # Example: Backend service allowed to connect to database and cache
+  - workload_spiffe_id: "spiffe://example.org/backend"
+    allowed_destinations:
+      - "https://db.internal.example.org:5432/*"
+      - "https://cache.internal.example.org:6379/*"
+      - "https://external-api.partner.com/v1/*"
+    description: "Backend service egress policy"
+
+  # Example: Wildcard support for workload groups
+  - workload_spiffe_id: "spiffe://example.org/microservice-*"
+    allowed_destinations:
+      - "https://*.internal.example.org/*"
+      - "https://shared-service.example.org/*"
+    description: "All microservices can access internal services"
+
+# Default policy when no match is found:
+# If a workload's SPIFFE ID doesn't match any policy above,
+# the request will be denied by default (deny-by-default).
+# To allow all destinations for unmatched workloads, set:
+# default_allow: true
+default_allow: false

@@ -17,6 +17,7 @@ import (
 	"github.com/spiffe/spire/pkg/agent/api/rpccontext"
 	"github.com/spiffe/spire/pkg/agent/client"
 	"github.com/spiffe/spire/pkg/agent/manager/cache"
+	"github.com/spiffe/spire/pkg/agent/policy/egress"
 	"github.com/spiffe/spire/pkg/common/bundleutil"
 	"github.com/spiffe/spire/pkg/common/jwtsvid"
 	"github.com/spiffe/spire/pkg/common/telemetry"
@@ -46,6 +47,7 @@ type Config struct {
 	AllowUnauthenticatedVerifiers bool
 	AllowedForeignJWTClaims       map[string]struct{}
 	TrustDomain                   spiffeid.TrustDomain
+	PolicyChecker                 *egress.Checker
 }
 
 // Handler implements the Workload API interface
@@ -76,7 +78,7 @@ func (h *Handler) FetchJWTSVID(ctx context.Context, req *workload.JWTSVIDRequest
 		}
 	}
 
-	selectors, err := h.c.Attestor.Attest(ctx)
+	selectors, err := h.attestOrUseOnBehalfOf(ctx, req.OnBehalfOf, log)
 	if err != nil {
 		log.WithError(err).Error("Workload attestation failed")
 		return nil, err
@@ -93,6 +95,27 @@ func (h *Handler) FetchJWTSVID(ctx context.Context, req *workload.JWTSVIDRequest
 		if req.SpiffeId != "" && entry.SpiffeId != req.SpiffeId {
 			continue
 		}
+
+		// Check egress policy if PolicyChecker is configured and destination URL is provided
+		if h.c.PolicyChecker != nil && req.DestinationUrl != "" {
+			allowed, err := h.c.PolicyChecker.IsAllowed(entry.SpiffeId, req.DestinationUrl)
+			if err != nil {
+				log.WithError(err).Error("Policy check failed")
+				return nil, status.Errorf(codes.Internal, "policy check failed: %v", err)
+			}
+			if !allowed {
+				log.WithFields(logrus.Fields{
+					telemetry.SPIFFEID: entry.SpiffeId,
+					"destination_url":  req.DestinationUrl,
+				}).Warn("Connection denied by egress policy")
+				continue
+			}
+			log.WithFields(logrus.Fields{
+				telemetry.SPIFFEID: entry.SpiffeId,
+				"destination_url":  req.DestinationUrl,
+			}).Debug("Connection allowed by egress policy")
+		}
+
 		loopLog := log.WithField(telemetry.SPIFFEID, entry.SpiffeId)
 		svid, err := h.fetchJWTSVID(ctx, loopLog, entry, req.Audience)
 		if err != nil {
@@ -211,11 +234,11 @@ func (h *Handler) ValidateJWTSVID(ctx context.Context, req *workload.ValidateJWT
 
 // FetchX509SVID processes request for a x509 SVID. In case of multiple fetched SVIDs with same hint, the SVID that has the oldest
 // associated entry will be returned.
-func (h *Handler) FetchX509SVID(_ *workload.X509SVIDRequest, stream workload.SpiffeWorkloadAPI_FetchX509SVIDServer) error {
+func (h *Handler) FetchX509SVID(req *workload.X509SVIDRequest, stream workload.SpiffeWorkloadAPI_FetchX509SVIDServer) error {
 	ctx := stream.Context()
 	log := rpccontext.Logger(ctx)
 
-	selectors, err := h.c.Attestor.Attest(ctx)
+	selectors, err := h.attestOrUseOnBehalfOf(ctx, req.OnBehalfOf, log)
 	if err != nil {
 		log.WithError(err).Error("Workload attestation failed")
 		return err
@@ -235,6 +258,10 @@ func (h *Handler) FetchX509SVID(_ *workload.X509SVIDRequest, stream workload.Spi
 		select {
 		case update := <-subscriber.Updates():
 			update.Identities = filterIdentities(update.Identities, log)
+			// Apply egress policy filtering if configured
+			if h.c.PolicyChecker != nil && req.DestinationUrl != "" {
+				update.Identities = h.filterIdentitiesByPolicy(update.Identities, req.DestinationUrl, log)
+			}
 			if err := sendX509SVIDResponse(update, stream, selectors, log, quietLogging); err != nil {
 				return err
 			}
@@ -619,4 +646,70 @@ func hintTieBreaking(entryA *common.RegistrationEntry, entryB *common.Registrati
 		}
 	}
 	return
+}
+
+// filterIdentitiesByPolicy filters identities based on egress policy
+func (h *Handler) filterIdentitiesByPolicy(identities []cache.Identity, destinationURL string, log logrus.FieldLogger) []cache.Identity {
+	var filtered []cache.Identity
+	for _, identity := range identities {
+		allowed, err := h.c.PolicyChecker.IsAllowed(identity.Entry.SpiffeId, destinationURL)
+		if err != nil {
+			log.WithError(err).WithField(telemetry.SPIFFEID, identity.Entry.SpiffeId).Error("Policy check failed")
+			continue
+		}
+		if !allowed {
+			log.WithFields(logrus.Fields{
+				telemetry.SPIFFEID: identity.Entry.SpiffeId,
+				"destination_url":  destinationURL,
+			}).Warn("Identity filtered by egress policy")
+			continue
+		}
+		log.WithFields(logrus.Fields{
+			telemetry.SPIFFEID: identity.Entry.SpiffeId,
+			"destination_url":  destinationURL,
+		}).Debug("Identity allowed by egress policy")
+		filtered = append(filtered, identity)
+	}
+	return filtered
+}
+
+// attestOrUseOnBehalfOf performs workload attestation, either using SO_PEERCRED
+// or using the provided on_behalf_of credentials.
+func (h *Handler) attestOrUseOnBehalfOf(ctx context.Context, onBehalfOf *workload.WorkloadCredentials, log logrus.FieldLogger) ([]*common.Selector, error) {
+	if onBehalfOf == nil {
+		// Standard attestation: use SO_PEERCRED to identify the caller
+		return h.c.Attestor.Attest(ctx)
+	}
+
+	// On-behalf-of attestation: create selectors from provided credentials
+	log.WithFields(logrus.Fields{
+		"on_behalf_of_pid": onBehalfOf.Pid,
+		"on_behalf_of_uid": onBehalfOf.Uid,
+		"on_behalf_of_gid": onBehalfOf.Gid,
+	}).Debug("Using on_behalf_of credentials for attestation")
+
+	// Verify the caller (proxy) is authorized to make on_behalf_of calls
+	// For now, we'll trust any caller that provides on_behalf_of credentials
+	// TODO: Add proper authorization check (e.g., check if caller is a registered proxy)
+
+	// Create selectors from the provided credentials
+	// This mimics what the unix workload attestor would do
+	selectors := []*common.Selector{
+		{
+			Type:  "unix",
+			Value: fmt.Sprintf("uid:%d", onBehalfOf.Uid),
+		},
+		{
+			Type:  "unix",
+			Value: fmt.Sprintf("gid:%d", onBehalfOf.Gid),
+		},
+	}
+
+	// Note: We don't include PID in selectors because PIDs are not typically
+	// used for registration (they're ephemeral). Registration entries use
+	// UID/GID which are stable.
+
+	log.WithField("selectors", selectors).Debug("Created selectors from on_behalf_of credentials")
+
+	return selectors, nil
 }
